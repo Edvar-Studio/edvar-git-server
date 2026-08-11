@@ -16,7 +16,12 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::Path,
+};
+
+use faccess::PathExt;
 
 use axum_server::tls_rustls::RustlsConfig;
 use clap::Parser;
@@ -40,7 +45,7 @@ struct Args {
     cert_file: String,
     #[arg(short, long, default_value_t = "".into(), help="The path to the private key file")]
     key_file: String,
-    #[arg(short, long, default_value_t = "~/.edvar-lfs/data".into(), help="The directory to store LFS data")]
+    #[arg(short, long, default_value_t = get_default_data_dir(), help="The directory to store LFS data")]
     data_dir: String,
     #[arg(short, long, required = true, help = "The base URL for the LFS server")]
     base_url: String,
@@ -52,10 +57,38 @@ struct AppState {
     base_url: String,
 }
 
+#[cfg(windows)]
+fn get_default_data_dir() -> String {
+    let appdata = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
+    std::path::Path::new(&appdata)
+        .join("edvar-lfs")
+        .join("data")
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+#[cfg(unix)]
+fn get_default_data_dir() -> String {
+    "/var/lib/edvar-lfs/data".into();
+}
+
 #[tokio::main]
 async fn main() {
     env_logger::init();
     let args = Args::parse();
+    // Check permissions for writing to the data_dir
+    let data_dir = Path::new(&args.data_dir);
+    std::fs::create_dir_all(&data_dir).expect("Failed to create data directory");
+    if !data_dir.writable() || !data_dir.readable() || !data_dir.is_dir() || !data_dir.executable()
+    {
+        eprintln!(
+            "Error: The data directory '{}' is not writable, readable, executable or directory. Please check the permissions and if it is a directory.",
+            args.data_dir
+        );
+        std::process::exit(1);
+    }
+
     let cert_file = args.cert_file;
     let key_file = args.key_file;
 
