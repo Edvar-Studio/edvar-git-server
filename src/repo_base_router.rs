@@ -1,5 +1,5 @@
 /*
-edvar-lfs - A simple LFS server
+edvar-git-server - A simple Git server
 Copyright (C) 2026  Edvar Studio - connect@edvarstudio.com
 
 This program is free software: you can redistribute it and/or modify
@@ -22,10 +22,10 @@ use crate::AppState;
 use axum::{
     Router,
     body::Body,
-    extract::{DefaultBodyLimit, Json, Path, State},
+    extract::{DefaultBodyLimit, Json, Path, Query, State},
     http::{
         HeaderMap,
-        header::{ACCEPT, CONTENT_TYPE},
+        header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE},
     },
     response::{IntoResponse, Response},
     routing::{post, put},
@@ -37,7 +37,7 @@ use tokio_util::io::ReaderStream;
 
 pub fn create_repo_router() -> Router<AppState> {
     Router::<AppState>::new()
-        .route("/objects/batch", post(handle_batch))
+        .route("info/lfs/objects/batch", post(handle_batch))
         .route(
             "/_basic/{oid}",
             put(handle_upload_objects_basic)
@@ -46,10 +46,19 @@ pub fn create_repo_router() -> Router<AppState> {
                 .layer(DefaultBodyLimit::disable())
                 .post(handle_verify_objects_basic),
         )
+        .route("/info/refs", post(handle_git_advertisement_request))
 }
 
 const LFS_ACCEPT_TYPE: &str = "application/vnd.git-lfs+json";
 const LFS_CONTENT_TYPE: &str = "application/vnd.git-lfs+json";
+
+
+fn format_lfs_basic_transfer_url(base_addr: &axum::http::Uri, repo_owner: &str, repo_id: &str, oid: &str) -> String {
+    format!(
+        "{}/{}/{}/_basic/{}",
+        base_addr, repo_owner, repo_id, oid
+    )
+}
 
 #[derive(Deserialize, Serialize, Debug)]
 struct BatchRequestRef {
@@ -195,10 +204,7 @@ async fn handle_batch(
         transfer: transfer,
         objects: Vec::from_iter(batch_request.objects.iter().map(|object| {
             let obj_act = BatchResponseObjectAction {
-                href: format!(
-                    "{}/{}/{}/_basic/{}", // TODO: Make sure to parse a valid url. This causes problems here and there
-                    state.base_url, repo_owner, repo_id, object.oid
-                ),
+                href: format_lfs_basic_transfer_url(&state.base_addr, repo_owner, repo_id, &object.oid).into(),
                 header: None,
                 expires_in: Some(3600),
                 expires_at: None,
@@ -209,9 +215,10 @@ async fn handle_batch(
                 size: object.size,
                 authenticated: true,
                 actions: match batch_request.operation.as_str() {
-                    "upload" => {
-                        HashMap::from([("upload".into(), obj_act.clone()), ("verify".into(), obj_act)])
-                    }
+                    "upload" => HashMap::from([
+                        ("upload".into(), obj_act.clone()),
+                        ("verify".into(), obj_act),
+                    ]),
                     "download" => HashMap::from([("download".into(), obj_act)]),
                     _ => HashMap::default(),
                 },
@@ -364,5 +371,76 @@ async fn handle_verify_objects_basic(
     return Response::builder()
         .status(axum::http::StatusCode::OK)
         .body("Verification successful".into())
+        .unwrap();
+}
+
+#[derive(Deserialize, Debug)]
+struct SmartGitServerParams {
+    pub service: String,
+}
+
+async fn handle_git_advertisement_request(
+    State(state): State<AppState>,
+    Path((repo_owner, repo_id)): Path<(String, String)>,
+    Query(params): Query<SmartGitServerParams>,
+) -> Response {
+    if params.service == "git-upload-pack" || params.service == "git-receive-pack" {
+        // Handle git-upload-pack by requesting from the actual git executable.
+        // Exec should be like this: `git upload-pack|receive-pack --stateless-rpc --advertise-refs <repo_abs_path>`
+        let exec = std::process::Command::new("git")
+            .env(
+                "GIT_DIR",
+                std::path::Path::new(&state.data_dir)
+                    .join(&repo_owner)
+                    .join(&repo_id),
+            )
+            .env("GIT_HTTP_EXPORT_ALL", "1")
+            .arg(
+                params
+                    .service
+                    .clone()
+                    .strip_prefix("git-")
+                    .expect("cutting the git- prefix failed."),
+            )
+            .arg("--stateless-rpc")
+            .arg("--advertise-refs")
+            .arg(
+                std::path::Path::new(&state.data_dir)
+                    .join(&repo_owner)
+                    .join(&repo_id),
+            )
+            .output();
+        let output = match exec {
+            Ok(output) => output,
+            Err(e) => {
+                eprintln!("Failed to execute git upload-pack: {}", e);
+                return Response::builder()
+                    .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                    .body("Failed to execute git upload-pack".into())
+                    .unwrap();
+            }
+        };
+        let mut response_bytes = Vec::new();
+        let service_line = format!("# service={}\n", params.service);
+        let pkt_len = service_line.len() + 4; // 4 for the length prefix
+        response_bytes.extend_from_slice(format!("{:04x}", pkt_len).as_bytes());
+        response_bytes.extend_from_slice(service_line.as_bytes());
+        response_bytes.extend_from_slice(b"0000");
+
+        response_bytes.extend_from_slice(&output.stdout);
+
+        return Response::builder()
+            .status(axum::http::StatusCode::OK)
+            .header(
+                CONTENT_TYPE,
+                format!("application/x-{}-advertisement", params.service),
+            )
+            .header(CACHE_CONTROL, "no-cache")
+            .body(Body::from(response_bytes))
+            .unwrap();
+    }
+    return Response::builder()
+        .status(axum::http::StatusCode::FORBIDDEN)
+        .body("Unsupported service".into())
         .unwrap();
 }

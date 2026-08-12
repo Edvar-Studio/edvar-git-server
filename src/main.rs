@@ -1,5 +1,5 @@
 /*
-edvar-lfs - A simple LFS server
+edvar-git-server - A simple git server.
 Copyright (C) 2026  Edvar Studio - connect@edvarstudio.com
 
 This program is free software: you can redistribute it and/or modify
@@ -21,14 +21,17 @@ use std::{
     path::Path,
 };
 
+use axum::http::Uri;
 use faccess::PathExt;
 
 use axum_server::tls_rustls::RustlsConfig;
 use clap::Parser;
+use log::info;
 
-mod repo_router;
+mod repository;
+mod database;
 
-/// Edvar LFS Server - A simple LFS server
+/// Edvar Git Server - A simple Git server
 #[derive(Debug, Parser)]
 #[command(version, about, long_about = None, author = "Edvar Studio <connect@edvarstudio.com>")]
 struct Args {
@@ -47,14 +50,23 @@ struct Args {
     key_file: String,
     #[arg(short, long, default_value_t = get_default_data_dir(), help="The directory to store LFS data")]
     data_dir: String,
-    #[arg(short, long, required = true, help = "The base URL for the LFS server")]
-    base_url: String,
 }
 
 #[derive(Clone)]
 struct AppState {
     data_dir: String,
-    base_url: String,
+    is_secure: bool,
+    base_addr: Option<axum::http::Uri>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        AppState {
+            data_dir: get_default_data_dir(),
+            is_secure: false,
+            base_addr: None,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -105,9 +117,21 @@ async fn main() {
         Some(_) => "https",
     };
 
+    let base_addr: Uri = {
+        let as_str = format!("{}://{}:{}", scheme, args.address, args.port);
+        as_str.parse::<Uri>().expect(
+            format!(
+                "Expected a valid base addr url ( {} ) to be constructed from {}, {}, {}",
+                as_str, scheme, args.address, args.port
+            )
+            .as_str(),
+        )
+    };
+
     let shared_data = AppState {
         data_dir: args.data_dir.clone(),
-        base_url: args.base_url.clone(),
+        is_secure: tls_config.is_some(),
+        base_addr: Some(base_addr),
     };
 
     let addr = SocketAddr::new(
@@ -116,9 +140,11 @@ async fn main() {
     );
 
     let app = axum::Router::<AppState>::new()
-        .nest("/{repo_owner}/{repo_id}", repo_router::create_repo_router())
+        .nest("/{repo_owner}/{repo_id}", repo_base_router::create_repo_router())
         .with_state(shared_data);
-    println!("Listening on {}://{}/", scheme, addr);
+
+    info!("Listening on {}://{}/", scheme, addr);
+
     let _server = if cert_file.is_empty() || key_file.is_empty() {
         axum_server::bind(addr)
             .serve(app.into_make_service())
