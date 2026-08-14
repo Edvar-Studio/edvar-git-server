@@ -17,6 +17,8 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 
+use std::collections::HashMap;
+
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Path, Request, State},
@@ -26,7 +28,7 @@ use axum::{
     routing::post,
 };
 use futures_util::stream::TryStreamExt;
-use log::{debug, error};
+use tracing::{debug, error};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, process::Command,
 };
@@ -59,10 +61,12 @@ pub fn create_repository_router(state: AppState) -> axum::Router<AppState> {
 }
 
 async fn check_repository_is_dot_git(
-    Path((_repo_owner, repo_id)): Path<(String, String)>,
+    Path(params): Path<HashMap<String, String>>,
     req: Request,
     next: Next,
 ) -> Response {
+    debug!("Checking if repository is a .git repository: {:?}", params);
+    let repo_id = params.get("repo_name").cloned().unwrap_or_default();
     if !repo_id.ends_with(".git") {
         return axum::response::Response::builder()
             .status(axum::http::StatusCode::NOT_FOUND)
@@ -74,13 +78,16 @@ async fn check_repository_is_dot_git(
 
 async fn check_repository_exists(
     State(state): State<AppState>,
-    Path((repo_owner, repo_id)): Path<(String, String)>,
+    Path(params): Path<HashMap<String, String>>,
     req: Request,
     next: Next,
 ) -> Response {
+    debug!("Checking if repository exists: {:?}", params);
+    let repo_owner = params.get("repo_owner").cloned().unwrap_or_default();
+    let repo_name = params.get("repo_name").cloned().unwrap_or_default().strip_suffix(".git").unwrap_or_default().to_string();
     let repo_path = std::path::Path::new(&state.repositories_dir)
         .join(&repo_owner)
-        .join(format!("{}", repo_id));
+        .join(format!("{}.git", repo_name));
     if !repo_path.exists() || !repo_path.is_dir() {
         return axum::response::Response::builder()
             .status(axum::http::StatusCode::NOT_FOUND)
@@ -93,16 +100,16 @@ async fn check_repository_exists(
 async fn exec_git_rpc(
     action: &'static str,
     repo_owner: &str,
-    repo_id: &str,
+    repo_name: &str,
     state: &AppState,
     headers: &HeaderMap,
     body: Body,
 ) -> Response {
-    log::info!(
+    tracing::info!(
         "Handling git {} request for repo: {}/{}",
         action,
         repo_owner,
-        repo_id
+        repo_name
     );
     let expected_content_type = format!("application/x-git-{}-request", action)
         .parse::<HeaderValue>()
@@ -125,7 +132,7 @@ async fn exec_git_rpc(
 
     let repo_path = std::path::Path::new(&state.repositories_dir)
         .join(&repo_owner)
-        .join(&repo_id);
+        .join(&repo_name);
 
     let mut cmd: Command = Command::new("git");
     cmd.arg(action)
@@ -215,11 +222,11 @@ async fn exec_git_rpc(
                 Ok(_) => {
                     let trimmed = line.trim_end();
                     if !trimmed.is_empty() {
-                        log::error!("[git {} stderr] {}", action, trimmed);
+                        error!("[git {} stderr] {}", action, trimmed);
                     }
                 }
                 Err(e) => {
-                    log::error!("Error reading git {} stderr: {}", action, e);
+                    error!("Error reading git {} stderr: {}", action, e);
                     break;
                 }
             }
@@ -230,7 +237,7 @@ async fn exec_git_rpc(
         match child.wait().await {
             Ok(status) => {
                 if !status.success() {
-                    log::error!(
+                    error!(
                         "git {} process exited with status: {}",
                         action,
                         status.code().unwrap_or(-1)
@@ -238,7 +245,7 @@ async fn exec_git_rpc(
                 }
             }
             Err(e) => {
-                log::error!("Failed to wait for git {} process: {}", action, e);
+                error!("Failed to wait for git {} process: {}", action, e);
             }
         }
     });

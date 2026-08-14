@@ -4,7 +4,7 @@ use axum::{
     http::header::{CACHE_CONTROL, CONTENT_TYPE},
     response::Response,
 };
-use log::info;
+use tracing::info;
 use serde::Deserialize;
 
 use crate::AppState;

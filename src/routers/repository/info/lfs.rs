@@ -22,7 +22,7 @@ use axum::{
     http::{self, Uri},
     routing::post,
 };
-use log::error;
+use tracing::{debug, error};
 use std::collections::HashMap;
 use tokio_stream::StreamExt;
 use tokio_util::io::ReaderStream;
@@ -44,7 +44,7 @@ pub fn create_lfs_router() -> axum::Router<AppState> {
     axum::Router::<AppState>::new()
         .route("/objects/batch", post(handle_batch))
         .route(
-            "/transfer/_basic/{oid_0_2}/{oid_2_4}/{oid}",
+            "/transfer/_basic/{oid}",
             axum::routing::get(handle_download_objects_basic)
                 .layer(DefaultBodyLimit::disable())
                 .post(handle_verify_objects_basic)
@@ -285,7 +285,7 @@ fn get_lfs_object_path_from_oid(state: &AppState, oid: &str) -> std::path::PathB
     std::path::Path::new(&state.lfs_dir)
         .join(oid.get(0..2).unwrap_or(""))
         .join(oid.get(2..4).unwrap_or(""))
-        .join(oid.get(4..).unwrap_or(""))
+        .join(oid)
 }
 
 // TODO: Later check if the repo has a real request for the upload and add a authentication step for these.
@@ -297,6 +297,7 @@ async fn handle_upload_objects_basic(
     // If already existing, return 200 OK.
     let p = get_lfs_object_path_from_oid(&state, &oid);
     if p.exists() {
+        debug!("Object already exists: {:?}", p);
         return Response::builder()
             .status(axum::http::StatusCode::OK)
             .body("Object already exists".into())
@@ -304,7 +305,7 @@ async fn handle_upload_objects_basic(
     }
     // Write the data to the appropriate location in the data directory.
     let mut stream = body.into_data_stream();
-
+    debug!("Writing new object to path: {:?}", p);
     let parent_dir = p.parent().unwrap();
     match std::fs::create_dir_all(parent_dir) {
         Ok(_) => {}

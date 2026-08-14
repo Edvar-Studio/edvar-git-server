@@ -26,7 +26,9 @@ use faccess::PathExt;
 
 use axum_server::tls_rustls::RustlsConfig;
 use clap::Parser;
-use log::{error, info};
+use tower_http::trace::TraceLayer;
+use tracing::{error, info};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::routers::create_main_router;
 
@@ -54,6 +56,13 @@ struct Args {
     repositories_dir: String,
     #[arg(short, long, default_value_t = get_default_lfs_dir(), help="The directory to store LFS data")]
     lfs_dir: String,
+    #[arg(
+        short,
+        long,
+        default_value_t = false,
+        help = "Enable tracing of http requests"
+    )]
+    trace: bool,
 }
 
 #[derive(Clone)]
@@ -107,12 +116,14 @@ fn get_default_lfs_dir() -> String {
 
 #[tokio::main]
 async fn main() {
-    env_logger::init();
     let args = Args::parse();
     // Check permissions for writing to the data_dir
     let repositories_dir = Path::new(&args.repositories_dir);
     std::fs::create_dir_all(&repositories_dir).expect("Failed to create repositories directory");
-    if !repositories_dir.writable() || !repositories_dir.readable() || !repositories_dir.is_dir() || !repositories_dir.executable()
+    if !repositories_dir.writable()
+        || !repositories_dir.readable()
+        || !repositories_dir.is_dir()
+        || !repositories_dir.executable()
     {
         error!(
             "Error: The repositories directory '{}' is not writable, readable, executable or directory. Please check the permissions and if it is a directory.",
@@ -120,6 +131,15 @@ async fn main() {
         );
         std::process::exit(1);
     }
+
+    info!("Tracing of http requests is enabled.");
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer())
+        .with(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or("edvar-git-server=debug,tower_http=debug".into()),
+        )
+        .init();
 
     let lfs_dir = Path::new(&args.lfs_dir);
     std::fs::create_dir_all(&lfs_dir).expect("Failed to create LFS directory");
@@ -169,7 +189,12 @@ async fn main() {
         args.port,
     );
 
-    let app = create_main_router(shared_data.clone()).with_state(shared_data);
+    let app = match args.trace {
+        false => create_main_router(shared_data.clone()).with_state(shared_data),
+        true => create_main_router(shared_data.clone())
+            .with_state(shared_data)
+            .layer(TraceLayer::new_for_http()),
+    };
 
     info!("Listening on {}://{}/", scheme, addr);
 
