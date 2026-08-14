@@ -87,12 +87,6 @@ async fn check_repository_exists(
             .body("Repository not found".into())
             .unwrap();
     }
-    log::info!(
-        "Repository exists: {}/{} at path: {}",
-        repo_owner,
-        repo_id,
-        repo_path.display()
-    );
     return next.run(req).await;
 }
 

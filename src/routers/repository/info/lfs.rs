@@ -16,7 +16,13 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
-use axum::{body::Body, extract::DefaultBodyLimit, http::Uri, routing::post};
+use axum::{
+    body::Body,
+    extract::DefaultBodyLimit,
+    http::{self, Uri},
+    routing::post,
+};
+use log::error;
 use std::collections::HashMap;
 use tokio_stream::StreamExt;
 use tokio_util::io::ReaderStream;
@@ -30,7 +36,6 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
-use log::{debug, error};
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
@@ -39,7 +44,7 @@ pub fn create_lfs_router() -> axum::Router<AppState> {
     axum::Router::<AppState>::new()
         .route("/objects/batch", post(handle_batch))
         .route(
-            "/transfer/_basic/{oid}",
+            "/transfer/_basic/{oid_0_2}/{oid_2_4}/{oid}",
             axum::routing::get(handle_download_objects_basic)
                 .layer(DefaultBodyLimit::disable())
                 .post(handle_verify_objects_basic)
@@ -56,7 +61,7 @@ fn format_lfs_basic_transfer_url(
     repo_owner: &str,
     repo_id: &str,
     oid: &str,
-) -> Uri {
+) -> Result<Uri, http::Error> {
     Uri::builder()
         .scheme(base_addr.scheme_str().unwrap_or("http"))
         .authority(base_addr.authority().map(|a| a.as_str()).unwrap_or(""))
@@ -65,18 +70,6 @@ fn format_lfs_basic_transfer_url(
             repo_owner, repo_id, oid
         ))
         .build()
-        .unwrap_or_else(|_| {
-            error!(
-                "Failed to build LFS basic transfer URL for repo {}/{} with oid: {}",
-                repo_owner, repo_id, oid
-            );
-            format!(
-                "{}/{}/{}/info/lfs/transfer/_basic/{}",
-                base_addr, repo_owner, repo_id, oid
-            )
-            .parse::<Uri>()
-            .unwrap_or(Uri::default())
-        })
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -109,11 +102,18 @@ struct BatchResponseObjectAction {
 }
 
 #[derive(Deserialize, Serialize, Debug)]
+struct BatchResponseObjectError {
+    code: u16,
+    message: String,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
 struct BatchResponseObject {
     oid: String,
     size: u64,
     authenticated: bool,
-    actions: HashMap<String, BatchResponseObjectAction>,
+    actions: Option<HashMap<String, BatchResponseObjectAction>>,
+    error: Option<BatchResponseObjectError>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -129,15 +129,11 @@ async fn handle_batch(
     headers: HeaderMap,
     Json(batch_request): Json<BatchRequest>,
 ) -> Response {
-    debug!(
-        "Received batch request for repo {}/{}: {:?}",
-        repo_owner, repo_id, batch_request
-    );
     match headers.get(ACCEPT) {
         Some(accept_header) if accept_header == LFS_JSON_MIME_TYPE => {}
         _ => {
             return (
-                axum::http::StatusCode::BAD_REQUEST,
+                axum::http::StatusCode::NOT_ACCEPTABLE,
                 "Missing or invalid LFS Accept header",
             )
                 .into_response();
@@ -208,13 +204,7 @@ async fn handle_batch(
             "basic".to_string()
         }
     };
-
     // Process batch requests.
-    println!(
-        "Received batch request for repo {}/{} with operation: {}. Selected transfer: {}",
-        repo_owner, repo_id, batch_request.operation, transfer
-    );
-
     let response = BatchResponse {
         hash_algo: match batch_request.hash_algo {
             Some(algo) => Some(algo),
@@ -222,14 +212,30 @@ async fn handle_batch(
         },
         transfer: transfer,
         objects: Vec::from_iter(batch_request.objects.iter().map(|object| {
+            let exists = get_lfs_object_path_from_oid(&state, &object.oid).exists();
+            let obj_url = match format_lfs_basic_transfer_url(
+                &state.base_addr,
+                repo_owner.as_str(),
+                repo_id.as_str(),
+                &object.oid,
+            ) {
+                Ok(uri) => uri.to_string(),
+                Err(e) => {
+                    eprintln!("Failed to format LFS basic transfer URL: {}", e);
+                    return BatchResponseObject {
+                        oid: object.oid.clone(),
+                        size: object.size,
+                        authenticated: false,
+                        actions: None,
+                        error: Some(BatchResponseObjectError {
+                            code: 500,
+                            message: "Failed to format LFS basic transfer URL".to_string(),
+                        }),
+                    };
+                }
+            };
             let obj_act = BatchResponseObjectAction {
-                href: format_lfs_basic_transfer_url(
-                    &state.base_addr,
-                    repo_owner.as_str(),
-                    repo_id.as_str(),
-                    &object.oid,
-                )
-                .to_string(),
+                href: obj_url,
                 header: None,
                 expires_in: Some(3600),
                 expires_at: None,
@@ -239,13 +245,30 @@ async fn handle_batch(
                 oid: object.oid.clone(),
                 size: object.size,
                 authenticated: true,
+                error: match batch_request.operation.as_str() {
+                    "upload" => None,
+                    "download" => match exists {
+                        true => None,
+                        false => Some(BatchResponseObjectError {
+                            code: 404,
+                            message: "Object not found".to_string(),
+                        }),
+                    },
+                    _ => None,
+                },
                 actions: match batch_request.operation.as_str() {
-                    "upload" => HashMap::from([
-                        ("upload".into(), obj_act.clone()),
-                        ("verify".into(), obj_act),
-                    ]),
-                    "download" => HashMap::from([("download".into(), obj_act)]),
-                    _ => HashMap::default(),
+                    "upload" => match exists {
+                        true => None,
+                        false => Some(HashMap::from([
+                            ("upload".into(), obj_act.clone()),
+                            ("verify".into(), obj_act),
+                        ])),
+                    },
+                    "download" => match exists {
+                        true => Some(HashMap::from([("download".into(), obj_act)])),
+                        false => None,
+                    },
+                    _ => None,
                 },
             }
         })),
@@ -258,31 +281,38 @@ async fn handle_batch(
         .unwrap();
 }
 
+fn get_lfs_object_path_from_oid(state: &AppState, oid: &str) -> std::path::PathBuf {
+    std::path::Path::new(&state.lfs_dir)
+        .join(oid.get(0..2).unwrap_or(""))
+        .join(oid.get(2..4).unwrap_or(""))
+        .join(oid.get(4..).unwrap_or(""))
+}
+
+// TODO: Later check if the repo has a real request for the upload and add a authentication step for these.
 async fn handle_upload_objects_basic(
     State(state): State<AppState>,
-    Path((repo_owner, repo_id, oid)): Path<(String, String, String)>,
+    Path((_repo_owner, _repo_id, oid)): Path<(String, String, String)>,
     body: Body,
 ) -> Response {
-    println!(
-        "Received basic upload request for repo {}/{} with oid: {}",
-        repo_owner, repo_id, oid
-    );
-
+    // If already existing, return 200 OK.
+    let p = get_lfs_object_path_from_oid(&state, &oid);
+    if p.exists() {
+        return Response::builder()
+            .status(axum::http::StatusCode::OK)
+            .body("Object already exists".into())
+            .unwrap();
+    }
     // Write the data to the appropriate location in the data directory.
     let mut stream = body.into_data_stream();
 
-    let p = std::path::Path::new(&state.lfs_dir)
-        .join(&repo_owner)
-        .join(&repo_id)
-        .join(&oid);
     let parent_dir = p.parent().unwrap();
     match std::fs::create_dir_all(parent_dir) {
         Ok(_) => {}
         Err(e) => {
-            eprintln!("Failed to create directories: {}", e);
+            error!("Failed to create directories: {}", e);
             return Response::builder()
                 .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
-                .body("Failed to create appropriate directories".into())
+                .body("Internal server error.".into())
                 .unwrap();
         }
     }
@@ -292,28 +322,28 @@ async fn handle_upload_objects_basic(
                 match chunk {
                     Ok(bytes) => {
                         if let Err(e) = std::io::Write::write_all(&mut file, &bytes) {
-                            eprintln!("Failed to write to file: {}", e);
+                            error!("Failed to write to file: {}", e);
                             return Response::builder()
                                 .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
-                                .body("Failed to write to file".into())
+                                .body("Internal server error.".into())
                                 .unwrap();
                         }
                     }
                     Err(e) => {
-                        eprintln!("Failed to read chunk from body: {}", e);
+                        error!("Failed to read chunk from body: {}", e);
                         return Response::builder()
                             .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
-                            .body("Failed to read chunk from body".into())
+                            .body("Internal server error.".into())
                             .unwrap();
                     }
                 }
             }
         }
         Err(e) => {
-            eprintln!("Failed to create file: {}", e);
+            error!("Failed to create file: {}", e);
             return Response::builder()
                 .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
-                .body("Failed to create file".into())
+                .body("Internal server error.".into())
                 .unwrap();
         }
     }
@@ -326,25 +356,16 @@ async fn handle_upload_objects_basic(
 
 async fn handle_download_objects_basic(
     State(state): State<AppState>,
-    Path((repo_owner, repo_id, oid)): Path<(String, String, String)>,
+    Path((_repo_owner, _repo_id, oid)): Path<(String, String, String)>,
 ) -> Response {
-    println!(
-        "Received download request for repo {}/{} with oid: {}",
-        repo_owner, repo_id, oid
-    );
-
     // Check if the object exists in the data directory.
-    let obj_path = std::path::Path::new(&state.lfs_dir)
-        .join(&repo_owner)
-        .join(&repo_id)
-        .join("")
-        .join(&oid);
+    let obj_path = get_lfs_object_path_from_oid(&state, &oid);
 
     let exists_res = std::fs::exists(&obj_path);
     if exists_res.is_err() {
         return Response::builder()
             .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
-            .body("Failed to check if object exists".into())
+            .body("Internal server error.".into())
             .unwrap();
     } else if !exists_res.unwrap() {
         return Response::builder()
@@ -356,10 +377,10 @@ async fn handle_download_objects_basic(
     let file_stream = match tokio::fs::File::open(&obj_path).await {
         Ok(f) => ReaderStream::new(f),
         Err(e) => {
-            eprintln!("Failed to open file: {}", e);
+            error!("Failed to open file: {}", e);
             return Response::builder()
                 .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
-                .body("Failed to open file".into())
+                .body("Internal server error.".into())
                 .unwrap();
         }
     };
@@ -374,19 +395,16 @@ async fn handle_download_objects_basic(
 
 async fn handle_verify_objects_basic(
     State(state): State<AppState>,
-    Path((repo_owner, repo_id, oid)): Path<(String, String, String)>,
+    Path((_repo_owner, _repo_id, oid)): Path<(String, String, String)>,
 ) -> Response {
     // Check if the object exists in the data directory.
-    let obj_path = std::path::Path::new(&state.lfs_dir)
-        .join(&repo_owner)
-        .join(&repo_id)
-        .join(&oid);
+    let obj_path = get_lfs_object_path_from_oid(&state, &oid);
 
     let exists_res = std::fs::exists(&obj_path);
     if exists_res.is_err() {
         return Response::builder()
             .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
-            .body("Failed to check if object exists".into())
+            .body("Internal server error.".into())
             .unwrap();
     } else if !exists_res.unwrap() {
         return Response::builder()
