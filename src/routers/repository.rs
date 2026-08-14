@@ -65,7 +65,6 @@ async fn check_repository_is_dot_git(
     req: Request,
     next: Next,
 ) -> Response {
-    debug!("Checking if repository is a .git repository: {:?}", params);
     let repo_id = params.get("repo_name").cloned().unwrap_or_default();
     if !repo_id.ends_with(".git") {
         return axum::response::Response::builder()
@@ -82,7 +81,6 @@ async fn check_repository_exists(
     req: Request,
     next: Next,
 ) -> Response {
-    debug!("Checking if repository exists: {:?}", params);
     let repo_owner = params.get("repo_owner").cloned().unwrap_or_default();
     let repo_name = params.get("repo_name").cloned().unwrap_or_default().strip_suffix(".git").unwrap_or_default().to_string();
     let repo_path = std::path::Path::new(&state.repositories_dir)
