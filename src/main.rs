@@ -85,7 +85,7 @@ fn get_default_repositories_dir() -> String {
 }
 
 #[cfg(unix)]
-fn get_default_data_dir() -> String {
+fn get_default_repositories_dir() -> String {
     "/var/lib/edvar-git-server/repositories".into()
 }
 
