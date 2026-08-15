@@ -26,7 +26,7 @@ use faccess::PathExt;
 
 use axum_server::tls_rustls::RustlsConfig;
 use clap::Parser;
-use tower_http::trace::TraceLayer;
+use tower_http::{decompression::RequestDecompressionLayer, trace::TraceLayer};
 use tracing::{error, info};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -189,12 +189,12 @@ async fn main() {
         args.port,
     );
 
-    let app = match args.trace {
-        false => create_main_router(shared_data.clone()).with_state(shared_data),
-        true => create_main_router(shared_data.clone())
-            .with_state(shared_data)
-            .layer(TraceLayer::new_for_http()),
-    };
+    let mut app = create_main_router(shared_data.clone())
+        .with_state(shared_data)
+        .layer(RequestDecompressionLayer::new());
+    if args.trace {
+        app = app.layer(TraceLayer::new_for_http());
+    }
 
     info!("Listening on {}://{}/", scheme, addr);
 

@@ -16,7 +16,6 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
-
 use std::collections::HashMap;
 
 use axum::{
@@ -28,12 +27,13 @@ use axum::{
     routing::post,
 };
 use futures_util::stream::TryStreamExt;
-use tracing::{debug, error};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, process::Command,
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::Command,
 };
 use tokio_util::io::{ReaderStream, StreamReader};
 use tower::ServiceBuilder;
+use tracing::{debug, error};
 
 use crate::AppState;
 
@@ -82,7 +82,13 @@ async fn check_repository_exists(
     next: Next,
 ) -> Response {
     let repo_owner = params.get("repo_owner").cloned().unwrap_or_default();
-    let repo_name = params.get("repo_name").cloned().unwrap_or_default().strip_suffix(".git").unwrap_or_default().to_string();
+    let repo_name = params
+        .get("repo_name")
+        .cloned()
+        .unwrap_or_default()
+        .strip_suffix(".git")
+        .unwrap_or_default()
+        .to_string();
     let repo_path = std::path::Path::new(&state.repositories_dir)
         .join(&repo_owner)
         .join(format!("{}.git", repo_name));
@@ -128,6 +134,7 @@ async fn exec_git_rpc(
         }
     }
 
+
     let repo_path = std::path::Path::new(&state.repositories_dir)
         .join(&repo_owner)
         .join(&repo_name);
@@ -138,6 +145,7 @@ async fn exec_git_rpc(
         .arg(&repo_path)
         .env("GIT_HTTP_EXPORT_ALL", "1")
         .env("GIT_DIR", &repo_path)
+        .env("LC_ALL", "C")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -212,13 +220,13 @@ async fn exec_git_rpc(
 
     tokio::spawn(async move {
         let mut reader = BufReader::new(stderr);
-        let mut line = String::new();
+        let mut buffer = Vec::new();
         loop {
-            line.clear();
-            match reader.read_line(&mut line).await {
+            buffer.clear();
+            match reader.read_until(b'\n', &mut buffer).await {
                 Ok(0) => break, // EOF reached (git child process exited)
                 Ok(_) => {
-                    let trimmed = line.trim_end();
+                    let trimmed = String::from_utf8_lossy(&buffer).trim_end().to_string();
                     if !trimmed.is_empty() {
                         error!("[git {} stderr] {}", action, trimmed);
                     }
