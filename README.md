@@ -1,6 +1,8 @@
 # edvar-lfs
 A very very basic LFS server. Supporting https and http connections.
 
+> Note: This server now uses a git-based storage backend (migrated from the previous LFS-based storage).
+
 This LFS server should not be used where someone you do not trust can
 access. 
 
